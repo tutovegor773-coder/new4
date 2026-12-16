@@ -1,0 +1,65 @@
+name: Build Schedule IPA
+on: workflow_dispatch
+
+jobs:
+  build:
+    # Intel-раннер: быстрее берётся из очереди. Если когда-нибудь пропадёт — поставьте macos-15 (Apple Silicon).
+    runs-on: macos-15-intel
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      # Без Homebrew: на Intel он собирает всё из исходников (19+ минут и ошибки openssl).
+      # Берём готовые бинарники — установка занимает секунды.
+      - name: Установка xcodegen и ldid (готовые бинарники)
+        run: |
+          set -e
+          BIN="$RUNNER_TEMP/tools/bin"
+          mkdir -p "$BIN" "$RUNNER_TEMP/xg"
+
+          # --- xcodegen ---
+          if curl -fsSL --retry 3 -o "$RUNNER_TEMP/xcodegen.zip" \
+               "https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip"; then
+            unzip -oq "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP/xg"
+            XG=$(find "$RUNNER_TEMP/xg" -type f -name xcodegen | head -1)
+            chmod +x "$XG"
+            echo "$(dirname "$XG")" >> "$GITHUB_PATH"
+          else
+            echo "Не скачался готовый xcodegen — пробую brew"
+            brew install xcodegen
+          fi
+
+          # --- ldid (подпись entitlements) ---
+          ARCH=$(uname -m)   # x86_64 или arm64
+          if curl -fsSL --retry 3 -o "$BIN/ldid" \
+               "https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_macosx_${ARCH}"; then
+            chmod +x "$BIN/ldid"
+            echo "$BIN" >> "$GITHUB_PATH"
+          else
+            echo "Не скачался готовый ldid — пробую brew"
+            brew install ldid
+          fi
+
+      - name: Проверка инструментов
+        run: |
+          uname -m
+          xcodegen --version
+          which ldid
+          xcodebuild -version
+
+      - name: Генерация проекта (xcodegen)
+        run: xcodegen
+
+      - name: Сборка (без подписи)
+        run: |
+          xcodebuild -project SchoolPlanner.xcodeproj -scheme SchoolPlanner \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            DEBUG_INFORMATION_FORMAT=dwarf COMPILER_INDEX_STORE_ENABLE=NO \
+            build 2>&1 | tee build.log
+          STATUS=${PIPESTATUS[0]}
+          if [ "$STATUS" -ne 0 ]; then
+            echo "=============== ОШИБКИ КОМПИЛЯЦИИ ==============="
+            grep -E "error:" build.log | sort -u | head -60
+            exit
